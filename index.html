@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<!-- 外との通信をすべて禁止する -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob:; img-src data:">
+<title>ねむり手帳 実験</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; background: #10151f; color: #e8ecf3; font: 17px/1.7 -apple-system, "Hiragino Sans", "Yu Gothic UI", sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 24px 20px calc(40px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  h2 { font-size: 18px; margin: 28px 0 8px; }
+  p { margin: 0 0 12px; }
+  .sub { color: #a5b0c2; font-size: 15px; }
+  .warn { background: #3a2c12; color: #ffdf9e; border-radius: 12px; padding: 12px 14px; }
+  label { display: block; margin: 16px 0 6px; }
+  input[type=time] { width: 100%; font-size: 32px; padding: 10px; border-radius: 12px; border: 1px solid #5a6780; background: #1a2130; color: inherit; }
+  button { display: block; width: 100%; min-height: 54px; margin: 12px 0; border: 0; border-radius: 14px; font: inherit; font-weight: 600; background: #263147; color: #e8ecf3; }
+  button.main { background: #f0b45a; color: #22180a; }
+  button:focus-visible, input:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  ul { padding-left: 1.3em; margin: 0 0 12px; }
+  #result { white-space: pre-wrap; overflow-wrap: anywhere; background: #1a2130; border-radius: 12px; padding: 14px; font-size: 15px; }
+  #night, #ring { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; text-align: center; }
+  #night { background: #000; color: #6f6250; }
+  #night .clock { font-size: 72px; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  #night button { width: auto; padding: 0 28px; margin-top: 48px; background: #17130d; color: #8d7d66; }
+  #ring { background: #f0b45a; color: #22180a; }
+  #ring .clock { font-size: 72px; line-height: 1.3; }
+  #ring button { background: #22180a; color: #fff; min-height: 88px; font-size: 24px; }
+</style>
+</head>
+<body>
+<main id="home">
+  <h1>ねむり手帳 実験</h1>
+  <p class="sub">iPhoneのブラウザで、一晩止まらずに朝ちゃんと鳴るかを試すページ。音は大きさだけを測って、録音も送信もしません。</p>
+  <p class="warn">これは実験です。寝すごさないように、iPhoneの「時計」アプリの目覚ましも必ずかけてください。</p>
+
+  <label for="time">起きたい時刻</label>
+  <input type="time" id="time" value="07:00">
+  <button class="main" id="start">この時刻ではじめる</button>
+  <button id="quick">1分後に鳴らして試す</button>
+  <p id="msg" role="alert"></p>
+
+  <h2>寝る前にすること</h2>
+  <ul>
+    <li>充電ケーブルをつなぐ</li>
+    <li>音量を上げる（まず「1分後」で大きさを確かめる）</li>
+    <li>このページを開いたまま、枕元に置く</li>
+    <li>電源ボタンを押さない。ほかのアプリに移らない</li>
+  </ul>
+
+  <h2>前回の結果</h2>
+  <div id="result">まだありません</div>
+  <button id="copy" hidden>結果をコピーする</button>
+</main>
+
+<div id="night" hidden>
+  <div class="clock" id="clock"></div>
+  <div id="info"></div>
+  <button id="stop">実験をやめる</button>
+</div>
+
+<div id="ring" hidden>
+  <div class="clock" id="ringClock"></div>
+  <p>おはよう！</p>
+  <button id="off">目覚ましを止める</button>
+</div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const KEY = 'nemuri-test-v1';
+const RING_LIMIT_MS = 10 * 60 * 1000;
+const hm = t => new Date(t).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', hour12: false });
+const hms = t => new Date(t).toLocaleTimeString('ja-JP', { hour12: false });
+
+let ctx, stream, analyser, buf, lock, timer, ringTimer, run = null;
+let minute = { sum: 0, n: 0, peak: 0 };
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(run)); } catch (e) { /* 保存できなくても目覚ましは続ける */ }
+}
+function log(text) {
+  if (!run) return;
+  if (run.events.length < 300) run.events.push([Date.now(), text]);
+  save();
+}
+
+function nextTime(value) {
+  const [h, m] = value.split(':').map(Number);
+  const d = new Date();
+  d.setHours(h, m, 0, 0);
+  if (d <= new Date()) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+
+async function keepAwake() {
+  if (!('wakeLock' in navigator)) { log('画面をつけたままにする機能がない'); return; }
+  try {
+    lock = await navigator.wakeLock.request('screen');
+    log('画面をつけたままにできた');
+    lock.addEventListener('release', () => log('画面をつけたままにする設定が外れた'));
+  } catch (e) { log('画面をつけたままにできない：' + e.name); }
+}
+
+async function start(alarmAt) {
+  $('msg').textContent = '';
+  $('start').disabled = $('quick').disabled = true;
+  try {
+    // 音の準備は、ボタンを押した直後でないとiPhoneに止められる
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    ctx.resume();
+    if (!navigator.mediaDevices) throw new Error('insecure');
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  } catch (e) {
+    $('msg').textContent = e.message === 'insecure'
+      ? 'マイクが使えません。https:// で始まるアドレスで開いてください。'
+      : 'マイクを使えませんでした（' + e.name + '）。マイクの許可を確かめて、もう一度押してください。';
+    if (ctx) ctx.close();
+    ctx = null;
+    $('start').disabled = $('quick').disabled = false;
+    return;
+  }
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  buf = new Float32Array(analyser.fftSize);
+  ctx.createMediaStreamSource(stream).connect(analyser);
+
+  run = { start: Date.now(), alarmAt, last: Date.now(), rangAt: null, offAt: null, end: null,
+          gaps: [], minutes: [], events: [], ua: navigator.userAgent };
+  minute = { sum: 0, n: 0, peak: 0 };
+  const track = stream.getAudioTracks()[0];
+  track.addEventListener('mute', () => log('マイクが一時停止した'));
+  track.addEventListener('unmute', () => log('マイクが戻った'));
+  track.addEventListener('ended', () => log('マイクが止まった'));
+  ctx.addEventListener('statechange', () => { if (ctx) log('音の状態：' + ctx.state); });
+  await keepAwake();
+
+  $('home').hidden = true;
+  $('night').hidden = false;
+  $('info').textContent = hm(alarmAt) + ' に鳴らします';
+  tick();
+  timer = setInterval(tick, 1000);
+}
+
+function tick() {
+  const now = Date.now();
+  // 1秒ごとに動くはず。5秒以上あいたら「止まっていた」と記録する
+  if (now - run.last > 5000) run.gaps.push([run.last, now]);
+  run.last = now;
+  $('clock').textContent = $('ringClock').textContent = hm(now);
+
+  if (!run.rangAt) {
+    analyser.getFloatTimeDomainData(buf);
+    let s = 0;
+    for (const v of buf) s += v * v;
+    const level = Math.sqrt(s / buf.length);
+    minute.sum += level; minute.n++;
+    minute.peak = Math.max(minute.peak, level);
+    if (minute.n >= 60) flushMinute(now);
+    if (now >= run.alarmAt) ring();
+  } else if (now - run.rangAt > RING_LIMIT_MS) {
+    log('10分鳴らしたので自動で止めた');
+    finish();
+  }
+}
+
+function flushMinute(now) {
+  if (!minute.n) return;
+  run.minutes.push([now, +(minute.sum / minute.n).toFixed(5), +minute.peak.toFixed(5)]);
+  minute = { sum: 0, n: 0, peak: 0 };
+  save();
+}
+
+function ring() {
+  run.rangAt = Date.now();
+  flushMinute(run.rangAt);
+  // マイクを使っている間は音が小さくなるという報告があるので、先にマイクを切る
+  stream.getTracks().forEach(t => t.stop());
+  $('night').hidden = true;
+  $('ring').hidden = false;
+  ctx.resume();
+  log('鳴らしはじめた（音の状態：' + ctx.state + '）');
+  let count = 0;
+  const beep = () => {
+    if (ctx.state !== 'running') ctx.resume();
+    const volume = Math.min(1, 0.25 + count++ * 0.05);
+    [0, 0.25, 0.5].forEach((delay, i) => {
+      const t = ctx.currentTime + delay;
+      const osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = [784, 988, 1175][i];
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(volume, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
+      osc.connect(gain).connect(ctx.destination);
+      osc.start(t); osc.stop(t + 0.45);
+    });
+  };
+  beep();
+  ringTimer = setInterval(beep, 1200);
+}
+
+function finish() {
+  clearInterval(timer);
+  clearInterval(ringTimer);
+  if (!run.rangAt) flushMinute(Date.now());
+  run.end = Date.now();
+  save();
+  stream.getTracks().forEach(t => t.stop());
+  const old = ctx;
+  ctx = null;
+  old.close();
+  if (lock) lock.release().catch(() => {});
+  lock = null;
+  show(run);
+  run = null;
+  $('night').hidden = $('ring').hidden = true;
+  $('home').hidden = false;
+  $('start').disabled = $('quick').disabled = false;
+}
+
+function show(r) {
+  if (!r) return;
+  const stopped = r.gaps.reduce((a, g) => a + g[1] - g[0], 0);
+  const levels = r.minutes.map(m => m[1]);
+  const lines = [
+    '始めた：' + new Date(r.start).toLocaleString('ja-JP'),
+    '最後に動いていた：' + hms(r.end || r.last),
+    '目覚ましの予定：' + hm(r.alarmAt),
+    '鳴らした：' + (r.rangAt ? hms(r.rangAt) + '（ずれ ' + Math.round((r.rangAt - r.alarmAt) / 1000) + '秒）' : '鳴っていない'),
+    '止まっていた回数：' + r.gaps.length + '回（合計 ' + Math.round(stopped / 1000) + '秒）',
+    ...r.gaps.slice(0, 10).map(g => '　' + hms(g[0]) + ' → ' + hms(g[1])),
+    '音の記録：' + r.minutes.length + '分ぶん',
+  ];
+  if (levels.length) {
+    lines.push('音の大きさ：平均 ' + (levels.reduce((a, b) => a + b, 0) / levels.length).toFixed(5) +
+      '／最大 ' + Math.max(...r.minutes.map(m => m[2])).toFixed(5));
+    if (Math.max(...r.minutes.map(m => m[2])) === 0) lines.push('※音がまったく取れていません');
+  }
+  if (!r.end) lines.push('※途中でページが閉じたか、止められたようです');
+  lines.push('できごと：', ...r.events.slice(0, 40).map(e => '　' + hms(e[0]) + ' ' + e[1]), '機種の情報：' + r.ua);
+  $('result').textContent = lines.join('\n');
+  $('copy').hidden = false;
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!run) return;
+  log(document.hidden ? '画面が隠れた' : '画面が戻った');
+  if (!document.hidden) {
+    if (ctx) ctx.resume();
+    keepAwake();
+  }
+});
+
+$('start').onclick = () => {
+  if (!$('time').value) { $('msg').textContent = '起きたい時刻を入れてください。'; return; }
+  start(nextTime($('time').value));
+};
+$('quick').onclick = () => start(Date.now() + 60000);
+$('stop').onclick = () => { if (confirm('実験をやめますか？ 目覚ましも鳴らなくなります。')) finish(); };
+$('off').onclick = () => { run.offAt = Date.now(); log('手で止めた'); finish(); };
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('result').textContent); $('copy').textContent = 'コピーしました'; }
+  catch (e) { $('copy').textContent = 'コピーできませんでした。文字を長押しして選んでください'; }
+};
+
+try { show(JSON.parse(localStorage.getItem(KEY))); } catch (e) { /* こわれた記録は無視する */ }
+</script>
+</body>
+</html>
